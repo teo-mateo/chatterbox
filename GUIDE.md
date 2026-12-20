@@ -109,6 +109,166 @@ To verify a certificate fingerprint manually:
 openssl s_client -connect irc.example.org:6697 </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256
 ```
 
+## Server Installation (Ergo)
+
+chatterbox needs an IRCv3 server. [Ergo](https://ergo.chat) 2.19 is the reference implementation. Here's how to install it as a systemd service on Linux.
+
+### Download and Verify
+
+```bash
+# Download the release
+cd /tmp
+curl -fsSL -O https://github.com/ergochat/ergo/releases/download/v2.19.1/ergo-2.19.1-linux-x86_64.tar.gz
+curl -fsSL -O https://github.com/ergochat/ergo/releases/download/v2.19.1/ergo-2.19.1-checksums.txt
+
+# Verify checksum
+tar xzf ergo-2.19.1-linux-x86_64.tar.gz
+grep linux-x86_64 ergo-2.19.1-checksums.txt | sha256sum -c -
+```
+
+### Install Binary and Create User
+
+```bash
+# Create system user
+sudo useradd --system --user-group --home-dir /var/lib/ergo --shell /usr/sbin/nologin ergo
+
+# Install binary
+sudo install -m 0755 ergo-2.19.1-linux-x86_64/ergo /usr/local/bin/ergo
+```
+
+### Configure
+
+Ergo does not merge defaults — you must start from the full `default.yaml` and modify it. The key settings for chatterbox compatibility:
+
+```yaml
+# Start from default.yaml, then set:
+network:
+  name: MyNetwork
+
+server:
+  name: irc.example.org
+
+listeners:
+  - :6697:
+      tls:
+        cert: /var/lib/ergo/fullchain.pem
+        key: /var/lib/ergo/privkey.pem
+  - 127.0.0.1:6667
+
+paths:
+  ircd.db: /var/lib/ergo/ircd.db
+  ircd.lock: /var/lib/ergo/ircd.lock
+  languages: /var/lib/ergo/languages
+  output: /var/lib/ergo/out
+  ircd.motd: /var/lib/ergo/ircd.motd
+
+history:
+  enabled: true
+  persistent: true
+  datastore: sqlite
+  path: /var/lib/ergo/ergo_history.db
+  expire-time: 30d
+  unregistered-channels: true
+
+accounts:
+  registration:
+    enabled: true
+  require-sasl:
+    enabled: false
+
+channels:
+  operator-only-creation: false
+```
+
+**Important gotchas:**
+- Copy `default.yaml` and modify it — Ergo does not merge defaults at load time
+- `languages.path` must exist or the server refuses to start
+- `lock-file` is a top-level key, not under `server:`
+
+### Set Up Directories and Certificates
+
+```bash
+sudo install -d -m 0750 -o root -g ergo /etc/ergo
+sudo install -d -m 0750 -o ergo -g ergo /var/lib/ergo /var/lib/ergo/out
+sudo cp -r ergo-2.19.1-linux-x86_64/languages /var/lib/ergo/languages
+sudo chown -R ergo:ergo /var/lib/ergo/languages
+
+# Generate self-signed certificates (must run as ergo user)
+sudo runuser -u ergo -- /usr/local/bin/ergo mkcerts --conf /etc/ergo/ircd.yaml
+sudo runuser -u ergo -- /usr/local/bin/ergo initdb --conf /etc/ergo/ircd.yaml --quiet
+```
+
+### Create systemd Unit
+
+```bash
+sudo tee /etc/systemd/system/ergo.service > /dev/null << 'EOF'
+[Unit]
+Description=Ergo IRC daemon
+After=network.target
+
+[Service]
+Type=notify
+User=ergo
+Group=ergo
+ExecStart=/usr/local/bin/ergo run --conf /etc/ergo/ircd.yaml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5s
+
+# Hardening
+ProtectSystem=strict
+ReadWritePaths=/var/lib/ergo
+NoNewPrivileges=true
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now ergo
+```
+
+### Firewall
+
+```bash
+# Allow TLS from LAN only (plaintext 6667 stays loopback-only)
+sudo ufw allow proto tcp from 192.168.0.0/24 to any port 6697 comment 'ergo irc tls'
+```
+
+### Verify
+
+```bash
+# Check service
+systemctl status ergo
+
+# Check listeners
+ss -tulpn | grep -E '6667|6697'
+
+# Test TLS handshake from another host
+openssl s_client -connect <server-ip>:6697 -brief
+```
+
+### Connect chatterbox
+
+In your chatterbox config, point to the server:
+
+```toml
+[server]
+host = "<server-ip>"
+port = 6697
+
+[tls]
+# Self-signed: pin on first use (default) or set fingerprint explicitly
+trust_on_first_use = true
+```
+
+To get the certificate fingerprint for explicit pinning:
+
+```bash
+openssl s_client -connect <server-ip>:6697 </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256
+```
+
 ## Quick Start
 
 ### 1. Start the IRC Server
